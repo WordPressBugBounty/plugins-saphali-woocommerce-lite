@@ -3,13 +3,13 @@
 Plugin Name: Saphali Woocommerce Lite
 Plugin URI: http://saphali.com/saphali-woocommerce-plugin-wordpress
 Description: Saphali Woocommerce Lite - это бесплатный вордпресс плагин, который добавляет набор дополнений к интернет-магазину на Woocommerce.
-Version: 2.0.1
+Version: 2.0.2
 Author: Saphali
 Author URI: http://saphali.com/
 Text Domain: saphali-woocommerce-lite
 Domain Path: /languages
 WC requires at least: 1.6.6
-WC tested up to: 9.6
+WC tested up to: 11.1
 */
 
 
@@ -41,7 +41,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
   
   // Подключение валюты и локализации
  define('SAPHALI_PLUGIN_DIR_URL',plugin_dir_url(__FILE__));
- define('SAPHALI_LITE_VERSION', '2.0.0' );
+ define('SAPHALI_LITE_VERSION', '2.0.2' );
  define('SAPHALI_PLUGIN_DIR_PATH',plugin_dir_path(__FILE__));
  class saphali_lite {
  var $email_order_id;
@@ -52,6 +52,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
  var $column_count_saphali;
  protected $keys;
  protected $checkout_type;
+ protected $handling_wp_error = false;
 
  protected static $_instance = null;
     /**
@@ -169,27 +170,396 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 		add_action('wp_error_added', array($this, 'wp_error_added'), 10, 4);
 		// do_action( 'wp_error_added', $code, $message, $data, $this );
 	}
-	function wp_error_added( $code, $message, $address_field_key, $wp_error ) {
-		if(!class_exists('Saphali_DateTime_Checkout_Field')) return;
-		$checkout_fields = SaphWooDateTime_Checkout_Field()->get_fields();
-		$finish_fields = array();
-		if ($checkout_fields) {
-			foreach (array('billing', 'shipping') as $method) {
-				if (isset($checkout_fields[$method])) {
-					foreach ($checkout_fields[$method] as $key => $val) {
-						$finish_fields[$method][str_replace("{$method}_", '', $key)] = $val['required'];
-					}
-					foreach ($checkout_fields['extra']['dellete_fields'] as $f) {
-						$finish_fields[$method][str_replace("{$method}_", '', $f)] = false;
+	/**
+	 * Return configured method IDs, excluding the special "all methods" value.
+	 *
+	 * @param mixed $methods Saved payment or shipping method setting.
+	 * @return array
+	 */
+	protected function normalize_checkout_methods( $methods ) {
+		$result = array();
+
+		foreach ( (array) $methods as $method ) {
+			if ( ! is_scalar( $method ) ) {
+				continue;
+			}
+
+			$method = trim( (string) $method );
+			if ( '' === $method || '0' === $method ) {
+				continue;
+			}
+
+			$result[] = $method;
+		}
+
+		return array_values( array_unique( $result ) );
+	}
+
+	/**
+	 * Get checkout data sent by both the final checkout request and update_checkout.
+	 *
+	 * @return array
+	 */
+	protected function get_checkout_request_data() {
+		$request_data = array();
+
+		// update_checkout sends the serialized form in post_data.
+		if ( isset( $_POST['post_data'] ) && is_string( $_POST['post_data'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			parse_str( wp_unslash( $_POST['post_data'] ), $request_data ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		}
+
+		foreach ( array( 'payment_method', 'shipping_method' ) as $key ) {
+			if ( isset( $_POST[ $key ] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+				$request_data[ $key ] = wc_clean( wp_unslash( $_POST[ $key ] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			}
+		}
+
+		return $request_data;
+	}
+
+	/**
+	 * Resolve the methods selected in either the classic checkout or Checkout Blocks.
+	 *
+	 * @param array $data Sanitized checkout data when available.
+	 * @return array
+	 */
+	public function get_selected_checkout_methods( $data = array() ) {
+		$request_data = $this->get_checkout_request_data();
+		$data         = is_array( $data ) ? array_merge( $request_data, $data ) : $request_data;
+		$payment     = '';
+		$shipping    = array();
+
+		if ( isset( $data['payment_method'] ) && is_scalar( $data['payment_method'] ) ) {
+			$payment = trim( (string) $data['payment_method'] );
+		}
+
+		if ( isset( $data['shipping_method'] ) ) {
+			$shipping = $this->normalize_checkout_methods( $data['shipping_method'] );
+		}
+
+		if ( function_exists( 'WC' ) && WC() && WC()->session ) {
+			if ( '' === $payment ) {
+				$session_payment = WC()->session->get( 'chosen_payment_method', '' );
+				if ( is_scalar( $session_payment ) ) {
+					$payment = trim( (string) $session_payment );
+				}
+			}
+
+			if ( empty( $shipping ) ) {
+				$shipping = $this->normalize_checkout_methods(
+					WC()->session->get( 'chosen_shipping_methods', array() )
+				);
+			}
+		}
+
+		return array(
+			'payment_method'  => $payment,
+			'shipping_method' => $shipping,
+		);
+	}
+
+	/**
+	 * Test a selected shipping rate against method IDs saved by the settings UI.
+	 *
+	 * The UI stores a method ID (for example local_pickup), while WooCommerce
+	 * normally stores a rate ID (for example local_pickup:4).
+	 *
+	 * @param array $selected Selected rate IDs.
+	 * @param array $allowed  Configured method IDs.
+	 * @return bool
+	 */
+	protected function selected_shipping_method_matches( $selected, $allowed ) {
+		foreach ( $selected as $selected_method ) {
+			$selected_base = preg_replace( '/:.*$/', '', $selected_method );
+
+			foreach ( $allowed as $allowed_method ) {
+				$allowed_base = preg_replace( '/:.*$/', '', $allowed_method );
+				if ( $selected_method === $allowed_method || $selected_base === $allowed_base ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Escape a literal for a JSON Schema pattern.
+	 *
+	 * preg_quote() cannot be used here because it also escapes hyphens. That
+	 * produces an invalid regular expression when Checkout Blocks compile the
+	 * schema with JavaScript's Unicode flag.
+	 *
+	 * @param string $value Literal value.
+	 * @return string
+	 */
+	protected function escape_json_schema_pattern( $value ) {
+		return strtr(
+			(string) $value,
+			array(
+				'\\' => '\\\\',
+				'.'  => '\\.',
+				'^'  => '\\^',
+				'$'  => '\\$',
+				'|'  => '\\|',
+				'('  => '\\(',
+				')'  => '\\)',
+				'['  => '\\[',
+				']'  => '\\]',
+				'{'  => '\\{',
+				'}'  => '\\}',
+				'*'  => '\\*',
+				'+'  => '\\+',
+				'?'  => '\\?',
+			)
+		);
+	}
+
+	/**
+	 * Whether a conditional checkout field belongs to the current method selection.
+	 *
+	 * Payment and shipping conditions are combined with AND. The value "0" means
+	 * that the corresponding method does not restrict the field.
+	 *
+	 * @param array $field Saved field settings.
+	 * @param array $data  Sanitized classic checkout data when available.
+	 * @return bool
+	 */
+	public function is_checkout_field_active( $field, $data = array() ) {
+		if ( ! is_array( $field ) ) {
+			return true;
+		}
+
+		$allowed_payment  = $this->normalize_checkout_methods(
+			isset( $field['payment_method'] ) ? $field['payment_method'] : array()
+		);
+		$allowed_shipping = $this->normalize_checkout_methods(
+			isset( $field['shipping_method'] ) ? $field['shipping_method'] : array()
+		);
+
+		if ( empty( $allowed_payment ) && empty( $allowed_shipping ) ) {
+			return true;
+		}
+
+		$selected = $this->get_selected_checkout_methods( $data );
+
+		if (
+			! empty( $allowed_payment )
+			&& (
+				'' === $selected['payment_method']
+				|| ! in_array( $selected['payment_method'], $allowed_payment, true )
+			)
+		) {
+			return false;
+		}
+
+		if (
+			! empty( $allowed_shipping )
+			&& ! $this->selected_shipping_method_matches( $selected['shipping_method'], $allowed_shipping )
+		) {
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Build WooCommerce's JSON Schema condition for an additional Checkout Block field.
+	 *
+	 * Conditional field schemas are supported by WooCommerce 9.9 and later.
+	 * Core address fields are handled by wp_error_added(), because WooCommerce does
+	 * not expose conditional schemas for those fields.
+	 *
+	 * @param array $field Saved field settings.
+	 * @return array Empty when the field is not conditional.
+	 */
+	public function get_checkout_field_condition_schema( $field ) {
+		if ( ! is_array( $field ) ) {
+			return array();
+		}
+
+		$allowed_payment  = $this->normalize_checkout_methods(
+			isset( $field['payment_method'] ) ? $field['payment_method'] : array()
+		);
+		$allowed_shipping = $this->normalize_checkout_methods(
+			isset( $field['shipping_method'] ) ? $field['shipping_method'] : array()
+		);
+		$properties       = array();
+		$required         = array();
+
+		if ( ! empty( $allowed_shipping ) ) {
+			$shipping_schemas = array();
+			foreach ( $allowed_shipping as $method ) {
+				$method_base        = preg_replace( '/:.*$/', '', $method );
+				$shipping_schemas[] = array(
+					'pattern' => '^' . $this->escape_json_schema_pattern( $method_base ) . '(?::.*)?$',
+				);
+			}
+
+			$properties['cart'] = array(
+				'type'       => 'object',
+				'properties' => array(
+					'shipping_rates' => array(
+						'type'     => 'array',
+						'contains' => array( 'anyOf' => $shipping_schemas ),
+					),
+				),
+				'required'   => array( 'shipping_rates' ),
+			);
+			$required[] = 'cart';
+		}
+
+		if ( ! empty( $allowed_payment ) ) {
+			$properties['checkout'] = array(
+				'type'       => 'object',
+				'properties' => array(
+					'payment_method' => array( 'enum' => $allowed_payment ),
+				),
+				'required'   => array( 'payment_method' ),
+			);
+			$required[] = 'checkout';
+		}
+
+		if ( empty( $properties ) ) {
+			return array();
+		}
+
+		return array(
+			'type'       => 'object',
+			'properties' => $properties,
+			'required'   => $required,
+		);
+	}
+
+	/**
+	 * Remove only the error that has just triggered wp_error_added().
+	 *
+	 * WP_Error::remove() removes every message sharing a code. Store API address
+	 * errors use one code for the whole address, so the remaining messages and
+	 * their data must be restored.
+	 *
+	 * @param string   $code     Error code.
+	 * @param WP_Error $wp_error Error object.
+	 */
+	protected function remove_last_wp_error( $code, $wp_error ) {
+		$messages = $wp_error->get_error_messages( $code );
+		if ( empty( $messages ) ) {
+			return;
+		}
+
+		array_pop( $messages );
+		$data = method_exists( $wp_error, 'get_all_error_data' )
+			? $wp_error->get_all_error_data( $code )
+			: array();
+		if ( ! empty( $data ) ) {
+			array_pop( $data );
+		}
+
+		$this->handling_wp_error = true;
+		$wp_error->remove( $code );
+		foreach ( $messages as $index => $existing_message ) {
+			$wp_error->add(
+				$code,
+				$existing_message,
+				isset( $data[ $index ] ) ? $data[ $index ] : ''
+			);
+		}
+		$this->handling_wp_error = false;
+	}
+
+	/**
+	 * Find the saved field represented by a WooCommerce validation error.
+	 *
+	 * @param string $code       Error code.
+	 * @param mixed  $error_data Error data.
+	 * @return array|null
+	 */
+	protected function get_field_from_validation_error( $code, $error_data ) {
+		$block_fields = get_option( 'woocommerce_saphali_fields_blocks', array() );
+
+		// Store API's final address validation uses billing/shipping as its code
+		// and the unprefixed address field key as error data.
+		if (
+			in_array( $code, array( 'billing', 'shipping' ), true )
+			&& is_scalar( $error_data )
+		) {
+			$field_key = $code . '_' . (string) $error_data;
+			$deleted   = isset( $block_fields['extra']['dellete_fields'] )
+				? (array) $block_fields['extra']['dellete_fields']
+				: array();
+
+			if ( in_array( $field_key, $deleted, true ) ) {
+				return array( 'deleted' => true );
+			}
+
+			if ( isset( $block_fields[ $code ][ $field_key ] ) ) {
+				return $block_fields[ $code ][ $field_key ];
+			}
+		}
+
+		$field_key = '';
+		if ( is_array( $error_data ) ) {
+			if ( isset( $error_data['id'] ) && is_scalar( $error_data['id'] ) ) {
+				$field_key = (string) $error_data['id'];
+			} elseif ( isset( $error_data['key'] ) && is_scalar( $error_data['key'] ) ) {
+				$field_key = (string) $error_data['key'];
+			}
+		}
+
+		// Classic checkout errors carry the full billing_/shipping_ field ID.
+		if ( preg_match( '/^(billing|shipping|order)_/', $field_key, $matches ) ) {
+			$classic_fields = get_option( 'woocommerce_saphali_filds_filters', array() );
+			if ( isset( $classic_fields[ $matches[1] ][ $field_key ] ) ) {
+				return $classic_fields[ $matches[1] ][ $field_key ];
+			}
+		}
+
+		// Additional Checkout Block fields use the registered saphali/... ID.
+		if ( 0 === strpos( $field_key, 'saphali/' ) && is_array( $block_fields ) ) {
+			foreach ( array( 'billing', 'shipping', 'order' ) as $group ) {
+				if ( empty( $block_fields[ $group ] ) || ! is_array( $block_fields[ $group ] ) ) {
+					continue;
+				}
+
+				foreach ( $block_fields[ $group ] as $saved_key => $field ) {
+					$registered_key = 'saphali/' . preg_replace( '/^' . preg_quote( $group, '/' ) . '_/', '', $saved_key );
+					if ( $registered_key === $field_key ) {
+						return $field;
 					}
 				}
 			}
 		}
 
-		if(strpos($message, str_replace('%s', '', __( '%s is required', 'woocommerce' ) ))) {
-			if(isset($finish_fields[$code][$address_field_key]) && !$finish_fields[$code][$address_field_key]) {
-				$wp_error->remove($code);
-			}
+		return null;
+	}
+
+	/**
+	 * Suppress required-field errors only when Saphali has hidden that exact field.
+	 *
+	 * @param string   $code       Error code.
+	 * @param string   $message    Error message.
+	 * @param mixed    $error_data Error data supplied by WooCommerce.
+	 * @param WP_Error $wp_error   Error object.
+	 */
+	function wp_error_added( $code, $message, $error_data, $wp_error ) {
+		if ( $this->handling_wp_error || ! is_wp_error( $wp_error ) ) {
+			return;
+		}
+
+		$field = $this->get_field_from_validation_error( $code, $error_data );
+		if ( null === $field ) {
+			return;
+		}
+
+		$is_required_error = in_array( $code, array( 'billing', 'shipping' ), true )
+			|| '_required' === substr( (string) $code, -9 );
+		$should_ignore = ! empty( $field['deleted'] )
+			|| ( isset( $field['public'] ) && ! $field['public'] )
+			|| ! $this->is_checkout_field_active( $field )
+			|| ( $is_required_error && empty( $field['required'] ) );
+
+		if ( $should_ignore ) {
+			$this->remove_last_wp_error( $code, $wp_error );
 		}
 	}
 	function custom_validate_customer_address( $address, $context = '' ) {
@@ -199,230 +569,77 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 	
 		return $address;
 	}
-	public function remove_no_valid_filds($key, $value, $errors) {
-		if (  version_compare( WOOCOMMERCE_VERSION, '3.0.0', '<' ) ) {
-			$is_e = true;
-			if( version_compare( WOOCOMMERCE_VERSION, '2.1', '<' ) ) {
-				global $woocommerce;
-				if(!empty($woocommerce->errors)) {
-					foreach($woocommerce->errors as $i => $_e) {
-						if( strpos($_e, strtolower(__($value["rf"], 'woocommerce')) ) !== false || strpos($_e, __($value["rf"], 'woocommerce')) !== false ) {
-							unset($woocommerce->errors[$i]);
-						} 
-					}
-				}
-			} else {
-				$s = WC()->session;
-				$notices = $s->get( 'wc_notices', array() );
-				if( isset( $notices['error'] ) ) {
-					foreach($notices['error'] as $i => $_e) {
-						if( strpos($_e, strtolower(__($value["rf"], 'woocommerce')) ) !== false || strpos($_e, __($value["rf"], 'woocommerce')) !== false ) {
-							unset($notices['error'][$i]);
-						} 
-					}
-				}
-				
-				if(empty($notices['error'])) {
-					unset($notices['error']);
-				}
-				$s->set( 'wc_notices', $notices );
-			}
-			
-		} else {
-			if( is_wp_error($errors) ) {
-				$is_e = true;
-				if( isset( $errors->errors["required-field"] ) ) {
-					foreach($errors->errors["required-field"] as $i => $_e) {
-						if( strpos($_e, strtolower(__($value["rf"], 'woocommerce')) ) !== false || strpos($_e, __($value["rf"], 'woocommerce')) !== false ) {
-							unset($errors->errors["required-field"][$i]);
-						} 
-						
-					}
-					
-				} elseif( isset( $errors->errors ) && is_array($errors->errors) && (strpos(array_keys( $errors->errors )[0], 'billing_') === 0 || strpos(array_keys( $errors->errors )[0], 'shipping_') === 0)  ) {
-					foreach($errors->errors as $i => $_e) {
-						if( strpos($_e[0], strtolower(__($value["rf"], 'woocommerce')) ) !== false || strpos($_e[0], __($value["rf"], 'woocommerce')) !== false ) {
-							unset($errors->errors[$i]);
-						} 
-					}
-				}
+	public function remove_no_valid_filds( $key, $value, $errors ) {
+		if ( ! is_wp_error( $errors ) ) {
+			return false;
+		}
+
+		foreach ( array( $key . '_required', $key . '_validation' ) as $code ) {
+			if ( in_array( $code, $errors->get_error_codes(), true ) ) {
+				$errors->remove( $code );
 			}
 		}
-		return $is_e;
+
+		return true;
 	}
-public function woocommerce_checkout_posted_data( $data ) {	
-		if(! isset($this->fieldss) )
-			$this->fieldss = get_option('woocommerce_saphali_filds_filters');
-		$fieldss = $this->fieldss;
-		$keys = array();
-		if( !version_compare( WOOCOMMERCE_VERSION, '2.1.0', '<' ) && isset($_POST['ship_to_different_address']) || version_compare( WOOCOMMERCE_VERSION, '2.1.0', '<' ) && !isset($_POST['shiptobilling']) ) {
-			$fieldss____ = array('billing', 'shipping');
-		} else $fieldss____ = array('billing');
-		foreach($fieldss____ as  $type) {
-			foreach($fieldss[$type] as $key => $value) {
-				if(isset($value['payment_method'])) {
-					$pm_k_remove = array();
-					foreach($value['payment_method'] as $k => $v) {
-						if($v === '0') {
-							$pm_k_remove[] = $k;
-						}
-					}
-					foreach($pm_k_remove as $k_remove) {
-						unset($value['payment_method'][$k_remove]);
-					}
-				}
-				if(isset($value['payment_method']) && !empty($value['payment_method'])) {
-					$r = ( isset($value["required"]) && $value["required"] );
-					$keys[ $key ] = array( 'pm' => $value['payment_method'], 'r' => $r, 'rf' => $value["label"], 'type' => $type );
-				}
-				if(isset($value['shipping_method'])) {
-					$pm_k_remove = array();
-					foreach($value['shipping_method'] as $k => $v) {
-						if($v === '0') {
-							$pm_k_remove[] = $k;
-						}
-					}
-					foreach($pm_k_remove as $k_remove) {
-						unset($value['shipping_method'][$k_remove]);
-					}
-				}
-				if(isset($value['shipping_method']) && !empty($value['shipping_method'])) {
-					$r = ( isset($value["required"]) && $value["required"] );
-					$keys[ $key ] = array( 'pm' => $value['shipping_method'], 'r' => $r, 'rf' => $value["label"], 'type' => $type );
+
+	public function woocommerce_checkout_posted_data( $data ) {
+		if ( ! isset( $this->fieldss ) ) {
+			$this->fieldss = get_option( 'woocommerce_saphali_filds_filters' );
+		}
+
+		if ( ! is_array( $this->fieldss ) ) {
+			return $data;
+		}
+
+		foreach ( array( 'billing', 'shipping', 'order' ) as $type ) {
+			if ( empty( $this->fieldss[ $type ] ) || ! is_array( $this->fieldss[ $type ] ) ) {
+				continue;
+			}
+
+			foreach ( $this->fieldss[ $type ] as $key => $field ) {
+				if ( ! $this->is_checkout_field_active( $field, $data ) ) {
+					unset( $data[ $key ] );
 				}
 			}
 		}
 
-  		foreach($keys as $key => $value) {
-        		$s_m= in_array($_POST['shipping_method'], (array)$value["pm"]) || in_array($_POST['shipping_method'][0], (array)$value["pm"]) || in_array( preg_replace('/\:(.*)$/', '', $_POST['shipping_method'][0]), (array)$value["pm"]);
-			if( !( in_array($_POST['payment_method'], (array)$value["pm"]) || $s_m ) ) {
-				unset( $data[$key] );
-			}
-  		}
 		return $data;
 	}
-	public function after_checkout_validation( $data, $errors = array() ) {	
-		if(! isset($this->fieldss) )
-			$this->fieldss = get_option('woocommerce_saphali_filds_filters');
-		$fieldss = $this->fieldss;
-		$keys = array();
-		if( !version_compare( WOOCOMMERCE_VERSION, '2.1.0', '<' ) && isset($_POST['ship_to_different_address']) || version_compare( WOOCOMMERCE_VERSION, '2.1.0', '<' ) && !isset($_POST['shiptobilling']) ) {
-			$fieldss____ = array('billing', 'shipping');
-		} else $fieldss____ = array('billing');
-		foreach($fieldss____ as  $type) {
-			foreach($fieldss[$type] as $key => $value) {
-				if(isset($value['payment_method'])) {
-					$pm_k_remove = array();
-					foreach($value['payment_method'] as $k => $v) {
-						if($v === '0') {
-							$pm_k_remove[] = $k;
-						}
-					}
-					foreach($pm_k_remove as $k_remove) {
-						unset($value['payment_method'][$k_remove]);
-					}
-				}
-				if(isset($value['payment_method']) && !empty($value['payment_method'])) {
-					$r = ( isset($value["required"]) && $value["required"] );
-					$keys[ $key ] = array( 'pm' => $value['payment_method'], 'r' => $r, 'rf' => $value["label"], 'type' => $type );
-				}
-				if(isset($value['shipping_method'])) {
-					$pm_k_remove = array();
-					foreach($value['shipping_method'] as $k => $v) {
-						if($v === '0') {
-							$pm_k_remove[] = $k;
-						}
-					}
-					foreach($pm_k_remove as $k_remove) {
-						unset($value['shipping_method'][$k_remove]);
-					}
-				}
-				if(isset($value['shipping_method']) && !empty($value['shipping_method'])) {
-					$r = ( isset($value["required"]) && $value["required"] );
-					$keys[ $key ] = array( 'pm' => $value['shipping_method'], 'r' => $r, 'rf' => $value["label"], 'type' => $type );
-				}
-			}
-		}
-		$is_e = false;
-		foreach($keys as $key => $value) {
-			$s_m = in_array($_POST['shipping_method'], (array)$value["pm"]) || in_array($_POST['shipping_method'][0], (array)$value["pm"]) || in_array( preg_replace('/\:(.*)$/', '', $_POST['shipping_method'][0]), (array)$value["pm"]);
-			if( !( in_array($_POST['payment_method'], (array)$value["pm"]) || $s_m ) ) {
-				unset( $_POST[$key] );
-			}
-			if( $value["r"] ) {
-				if(in_array($_POST['payment_method'], (array)$value["pm"]) ) {
-					if( empty($_POST[$key])) {
-						$is_e = $this->remove_no_valid_filds($key, $value, $errors);
-						if( version_compare( WOOCOMMERCE_VERSION, '3.0.0', '<' ) ) {
-							if( !version_compare( WOOCOMMERCE_VERSION, '2.6.0', '<' ) ) 
-							$this->comp_woocomerce_mess_error( sprintf( _x( '%s is a required field.', 'FIELDNAME is a required field.', 'woocommerce' ), '<strong>' . $value["rf"] . '</strong>' ) );
-							else 
-							$this->comp_woocomerce_mess_error( '<strong>' . $value["rf"] . '</strong> ' . __( 'is a required field.', 'woocommerce' ) );
-						} else {
-							switch ($value["type"]) {
-								case 'shipping' :
-									/* translators: %s: field name */
-									$field_label = __(_x( 'Shipping %s', 'checkout-validation', 'woocommerce' ), 'woocommerce' );
-								break;
-								case 'billing' :
-									/* translators: %s: field name */
-									$field_label = __(_x( 'Billing %s', 'checkout-validation', 'woocommerce' ), 'woocommerce' );
-								break;
-							}
-							if(version_compare( WOOCOMMERCE_VERSION, '5.1.0', '<' )) {
-								$fl =  function_exists('mb_strtolower') ? mb_strtolower(  sprintf( __( '%s is a required field.', 'woocommerce' ), '<strong>' . __( $value["rf"], 'woocommerce' ) . '</strong>' ) ) :  sprintf( __( '%s is a required field.', 'woocommerce' ), '<strong>' . __( $value["rf"], 'woocommerce' ) . '</strong>' );
-							} else {
-								$field_label = sprintf( __( '%s is a required field.', 'woocommerce' ), '<strong>' . $field_label . '</strong>' );
-								$fl = __( $value["rf"], 'woocommerce' );
-							}
-							$this->comp_woocomerce_mess_error( sprintf( $field_label, $fl ) );
-						}
-					}
-				} else {
-					if( empty($_POST[$key])) {
-						$is_e = $this->remove_no_valid_filds($key, $value, $errors);
-					}
-				}
-				
-				if( $s_m ) {
-					if( empty($_POST[$key])) {
-						$is_e = $this->remove_no_valid_filds($key, $value, $errors);
-						if( version_compare( WOOCOMMERCE_VERSION, '3.0.0', '<' ) ) {
-							if( !version_compare( WOOCOMMERCE_VERSION, '2.6.0', '<' ) ) 
-							$this->comp_woocomerce_mess_error( sprintf( _x( '%s is a required field.', 'FIELDNAME is a required field.', 'woocommerce' ), '<strong>' . $value["rf"] . '</strong>' ) );
-							else 
-							$this->comp_woocomerce_mess_error( '<strong>' . $value["rf"] . '</strong> ' . __( 'is a required field.', 'woocommerce' ) );
-						} else {
-							switch ($value["type"]) {
-								case 'shipping' :
-									/* translators: %s: field name */
-									$field_label = __(_x( 'Shipping %s', 'checkout-validation', 'woocommerce' ), 'woocommerce' );
-								break;
-								case 'billing' :
-									/* translators: %s: field name */
-									$field_label = __(_x( 'Billing %s', 'checkout-validation', 'woocommerce' ), 'woocommerce' );
-								break;
-							}
-							if(version_compare( WOOCOMMERCE_VERSION, '5.1.0', '<' )) {
-								$fl =  function_exists('mb_strtolower') ? mb_strtolower(  sprintf( __( '%s is a required field.', 'woocommerce' ), '<strong>' . __( $value["rf"], 'woocommerce' ) . '</strong>' ) ) :  sprintf( __( '%s is a required field.', 'woocommerce' ), '<strong>' . __( $value["rf"], 'woocommerce' ) . '</strong>' );
-							} else {
-								$field_label = sprintf( __( '%s is a required field.', 'woocommerce' ), '<strong>' . $field_label . '</strong>' );
-								$fl = __( $value["rf"], 'woocommerce' );
-							}
 
-							$this->comp_woocomerce_mess_error( sprintf( $field_label, $fl ) );
-						}
-					}
-				} else {
-					if( empty($_POST[$key])) {
-						$is_e = $this->remove_no_valid_filds($key, $value, $errors);
-					}
+	/**
+	 * Final safety net for validation added before woocommerce_checkout_posted_data.
+	 *
+	 * Modern WooCommerce skips fields removed from posted data. Removing the exact
+	 * per-field code here keeps compatibility without inspecting translated messages
+	 * or indexing an empty error array.
+	 *
+	 * @param array          $data   Posted checkout data.
+	 * @param WP_Error|array $errors Checkout errors.
+	 */
+	public function after_checkout_validation( $data, $errors = array() ) {
+		if ( ! is_wp_error( $errors ) ) {
+			return;
+		}
+
+		if ( ! isset( $this->fieldss ) ) {
+			$this->fieldss = get_option( 'woocommerce_saphali_filds_filters' );
+		}
+
+		if ( ! is_array( $this->fieldss ) ) {
+			return;
+		}
+
+		foreach ( array( 'billing', 'shipping', 'order' ) as $type ) {
+			if ( empty( $this->fieldss[ $type ] ) || ! is_array( $this->fieldss[ $type ] ) ) {
+				continue;
+			}
+
+			foreach ( $this->fieldss[ $type ] as $key => $field ) {
+				if ( ! $this->is_checkout_field_active( $field, $data ) ) {
+					$this->remove_no_valid_filds( $key, $field, $errors );
 				}
 			}
-		}
-		if($is_e &&  !version_compare( WOOCOMMERCE_VERSION, '3.0.0', '<' ) ) {
-			if(is_object($errors) && empty( $errors->errors["required-field"] ) )
-				$errors->remove( 'required-field' );
 		}
 	}
 	function comp_woocomerce_mess_error ($m) {

@@ -5,8 +5,8 @@ Plugin URI: http://saphali.com/saphali-woocommerce-plugin-wordpress
 Donate link: https://saphali.com/donations
 Tags: woocommerce, woo commerce Lite, russian ruble, ukrainian hryvnia, manager fields checkout
 Requires at least: 4.5
-Tested up to: 6.8
-Stable tag: 2.0.1
+Tested up to: 7.1
+Stable tag: 2.0.2
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -58,6 +58,10 @@ In case of an error (in WC > 3.4) "<em>Please enter an address to continue</em>"
 6. Switch to Classic Shortcode when editing the Checkout page.
 
 == Changelog ==
+
+= 2.0.2 =
+* Fixed checkout processing when required fields are hidden by the selected shipping or payment method.
+* Added native conditional visibility and validation for additional Checkout Block fields in WooCommerce 9.9 and newer.
 
 = 2.0.1 =
 * Localization issue

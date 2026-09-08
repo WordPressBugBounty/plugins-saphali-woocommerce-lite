@@ -132,18 +132,28 @@ if (! class_exists('Saphali_DateTime_Checkout_Field')) :
                     if ($val !== 'remove' && $val['added'] && strpos($key, "{$type}_") === 0) {
                         $render_fields[$type] = isset($render_fields[$type]) ? $render_fields[$type] : [];
                         $a = $val["added"] ? 'saphali-': '';
-                        array_push($render_fields[$type], array(
+                        $condition_schema = SaphWooManageFields()->get_checkout_field_condition_schema($val);
+                        $supports_conditional_fields = defined('WC_VERSION')
+                            && version_compare(WC_VERSION, '9.9.0', '>=')
+                            && !empty($condition_schema);
+                        $required = !empty($val['required']);
+                        $field_option = array(
                             'id'         => str_replace("{$type}_", 'saphali/', str_replace("{$type}_" . $a,"{$type}_", $key) ),
                             'label'      => __($val['label'], 'saphali-woocommerce-lite'),
                             'optionalLabel' => __($val['label'], 'saphali-woocommerce-lite') . __(' (optional)', 'saphali-woocommerce-lite'),
                             'location'   => $type !== 'order' ? 'address' : ($position_in_contact ? 'contact' : (version_compare(WOOCOMMERCE_VERSION, '8.9.0', '<') ? 'additional' : 'order')), // or 
                             'type'       => ($val['type'] === 'date' ? 'text' : (in_array($val['type'], ['text', 'select', 'checkbox']) ? $val['type'] : ($val['type'] === 'radio' ? 'select' : 'text'))),
-                            'required'   => $val['required'],
+                            'required'   => $required,
                             'attributes' => array(
                                 'title'        => isset($val['placeholder']) ? __($val['placeholder'], 'saphali-woocommerce-lite') : '',
                                 'autocomplete' => 'off',
                             )
-                        ));
+                        );
+                        if ($supports_conditional_fields) {
+                            $field_option['required'] = $required ? $condition_schema : false;
+                            $field_option['hidden'] = array('not' => $condition_schema);
+                        }
+                        array_push($render_fields[$type], $field_option);
                         if($val['type'] === 'date') {
                             $render_fields[$type][sizeof($render_fields[$type]) - 1]['attributes']['readOnly'] = true;
                         }
