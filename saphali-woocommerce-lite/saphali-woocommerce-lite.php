@@ -3,7 +3,7 @@
 Plugin Name: Saphali Woocommerce Lite
 Plugin URI: http://saphali.com/saphali-woocommerce-plugin-wordpress
 Description: Saphali Woocommerce Lite - это бесплатный вордпресс плагин, который добавляет набор дополнений к интернет-магазину на Woocommerce.
-Version: 2.0.2
+Version: 2.0.3
 Author: Saphali
 Author URI: http://saphali.com/
 Text Domain: saphali-woocommerce-lite
@@ -41,7 +41,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
   
   // Подключение валюты и локализации
  define('SAPHALI_PLUGIN_DIR_URL',plugin_dir_url(__FILE__));
- define('SAPHALI_LITE_VERSION', '2.0.2' );
+ define('SAPHALI_LITE_VERSION', '2.0.3' );
  define('SAPHALI_PLUGIN_DIR_PATH',plugin_dir_path(__FILE__));
  class saphali_lite {
  var $email_order_id;
@@ -102,6 +102,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 			// Hook in
 			
 			add_filter( 'woocommerce_checkout_fields' , array($this,'saphali_custom_override_checkout_fields') );
+			add_filter( 'woocommerce_checkout_fields', array( $this, 'apply_conditional_checkout_field_requirements' ), PHP_INT_MAX );
 			add_filter( 'wp' , array($this,'wp') );
 
 			add_filter( 'woocommerce_billing_fields',  array($this,'saphali_custom_billing_fields'), 10, 1 );
@@ -134,11 +135,6 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 					}
 				}
 			}
-		} else {
-			if($_POST ){
-				if(!(isset($_POST['saphali_save_fields']) || isset($_POST['saphali_reset_fields']) ) && !wp_verify_nonce( $_POST['_wpnonce'], 'fields-nonce'))
-				wp_die( __( 'Неуспешная верификация.', 'saphali-woocommerce-lite' ) );
-			}
 		}
 		add_filter( 'woocommerce_currencies',  array($this,'add_inr_currency') , 11);
 		add_filter( 'woocommerce_currency_symbol',  array($this,'add_inr_currency_symbol') , 1, 2 ); 
@@ -146,7 +142,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 		add_action( 'woocommerce_checkout_create_order',   array( $this, 'checkout_create_order' ), 99, 2 );
 		else
 			add_action( 'woocommerce_checkout_update_order_meta',   array( $this, 'checkout_update_order_meta' ), 99, 2 );
-		$this->column_count_saphali = get_option('column_count_saphali');
+		$this->column_count_saphali = absint( get_option( 'column_count_saphali', 0 ) );
 		if(!empty($this->column_count_saphali)) {
 			global $woocommerce_loop;
 			$woocommerce_loop['columns'] = $this->column_count_saphali; 
@@ -158,12 +154,12 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 			add_filter( 'woocommerce_admin_billing_fields', array($this,'woocommerce_admin_billing_fields'), 10, 1 );
 			add_filter( 'woocommerce_admin_shipping_fields', array($this,'woocommerce_admin_shipping_fields'), 10, 1 );
 		}
-		add_filter( 'woocommerce_checkout_posted_data', array($this,'woocommerce_checkout_posted_data'), 10, 1 );
+		add_filter( 'woocommerce_checkout_posted_data', array($this,'woocommerce_checkout_posted_data'), PHP_INT_MAX, 1 );
 		add_action("wp_enqueue_scripts", array($this,'wp_enqueue_scripts') );
 		if( version_compare( WOOCOMMERCE_VERSION, '3.0.0', '<' ) )
-		add_action( 'woocommerce_after_checkout_validation', array( $this, 'after_checkout_validation' ), 10 );
+		add_action( 'woocommerce_after_checkout_validation', array( $this, 'after_checkout_validation' ), PHP_INT_MAX );
 		else
-		add_action( 'woocommerce_after_checkout_validation', array( $this, 'after_checkout_validation' ), 10, 2 );
+		add_action( 'woocommerce_after_checkout_validation', array( $this, 'after_checkout_validation' ), PHP_INT_MAX, 2 );
 
 		// blocks
 		// add_filter( 'woocommerce_default_address_fields', array($this, 'custom_validate_customer_address'), 10, 2 );
@@ -361,6 +357,82 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 		}
 
 		return true;
+	}
+
+	/**
+	 * Whether WooCommerce is processing the final classic checkout submission.
+	 *
+	 * The regular checkout page must keep the configured required marker so that
+	 * a field still appears as required when JavaScript reveals it. During the
+	 * final request, however, an inactive field must be made optional before core
+	 * validation runs.
+	 *
+	 * @return bool
+	 */
+	protected function is_classic_checkout_submission() {
+		if ( empty( $_POST ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			return false;
+		}
+
+		if (
+			isset( $_POST['woocommerce-process-checkout-nonce'] ) // phpcs:ignore WordPress.Security.NonceVerification.Missing
+			|| isset( $_POST['_wpnonce'] ) // phpcs:ignore WordPress.Security.NonceVerification.Missing
+		) {
+			return true;
+		}
+
+		if ( isset( $_REQUEST['wc-ajax'] ) && is_scalar( $_REQUEST['wc-ajax'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+			return 'checkout' === sanitize_key( wp_unslash( (string) $_REQUEST['wc-ajax'] ) ); // phpcs:ignore WordPress.Security.NonceVerification.Recommended
+		}
+
+		return false;
+	}
+
+	/**
+	 * Disable required validation for fields hidden by the submitted methods.
+	 *
+	 * This runs after all checkout-field filters. Keeping the field definition in
+	 * place is important: WooCommerce and shipping extensions may legitimately
+	 * expect standard address keys to exist while the order is being created.
+	 *
+	 * @param array $fields Checkout fields.
+	 * @return array
+	 */
+	public function apply_conditional_checkout_field_requirements( $fields ) {
+		if ( ! $this->is_classic_checkout_submission() || ! is_array( $fields ) ) {
+			return $fields;
+		}
+
+		if ( ! isset( $this->fieldss ) ) {
+			$this->fieldss = get_option( 'woocommerce_saphali_filds_filters' );
+		}
+
+		if ( ! is_array( $this->fieldss ) ) {
+			return $fields;
+		}
+
+		foreach ( array( 'billing', 'shipping', 'order' ) as $type ) {
+			if (
+				empty( $this->fieldss[ $type ] )
+				|| ! is_array( $this->fieldss[ $type ] )
+				|| empty( $fields[ $type ] )
+				|| ! is_array( $fields[ $type ] )
+			) {
+				continue;
+			}
+
+			foreach ( $this->fieldss[ $type ] as $key => $field ) {
+				if (
+					isset( $fields[ $type ][ $key ] )
+					&& is_array( $fields[ $type ][ $key ] )
+					&& ! $this->is_checkout_field_active( $field )
+				) {
+					$fields[ $type ][ $key ]['required'] = false;
+				}
+			}
+		}
+
+		return $fields;
 	}
 
 	/**
@@ -598,8 +670,13 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 			}
 
 			foreach ( $this->fieldss[ $type ] as $key => $field ) {
-				if ( ! $this->is_checkout_field_active( $field, $data ) ) {
-					unset( $data[ $key ] );
+				if (
+					array_key_exists( $key, $data )
+					&& ! $this->is_checkout_field_active( $field, $data )
+				) {
+					// Keep the key for WooCommerce and shipping extensions, but do not
+					// carry a stale value from a method for which the field was visible.
+					$data[ $key ] = '';
 				}
 			}
 		}
@@ -608,11 +685,11 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 	}
 
 	/**
-	 * Final safety net for validation added before woocommerce_checkout_posted_data.
+	 * Final safety net for validation added outside the checkout-fields filter.
 	 *
-	 * Modern WooCommerce skips fields removed from posted data. Removing the exact
-	 * per-field code here keeps compatibility without inspecting translated messages
-	 * or indexing an empty error array.
+	 * Core validation sees inactive fields as non-required. Removing the exact
+	 * per-field code here also covers extensions that add their own validation error
+	 * later in the checkout flow, without inspecting translated messages.
 	 *
 	 * @param array          $data   Posted checkout data.
 	 * @param WP_Error|array $errors Checkout errors.
@@ -732,7 +809,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 						$address[str_replace($type . '_', '', $key)] = get_post_meta( $id, '_' . $key, true );
 						if(!empty($address[str_replace($type . '_', '', $key)]) && ( strpos($key, 'new_fild') !== false) && (isset($this->unuque) && !in_array($key, $this->unuque) )) {
 							$this->unuque[] = $key;
-							echo  '<label><strong>'. $field['label']. ':</strong></label> ' . $address[str_replace($type . '_', '', $key)].'<br />';	
+							echo  '<label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $address[str_replace($type . '_', '', $key)] ).'<br />';	
 						}
 					}
 				}
@@ -750,7 +827,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 				$address[ str_replace('order_', '', $key) ] = get_post_meta( $id, '_' . $key, true );
 				if( !empty($address[ str_replace('order_', '', $key) ]) && ( strpos($key, 'new_fild') === false) && (isset($this->unuque) && !in_array($key, $this->unuque) ) ) {
 					$this->unuque[] = $key;
-					echo  '<label><strong>'. $field['label']. ':</strong></label> ' . $address[ str_replace('order_', '', $key) ] . '<br />';
+					echo  '<label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $address[ str_replace('order_', '', $key) ] ) . '<br />';
 				}
 			}
 		}
@@ -766,7 +843,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 						$address[str_replace($type . '_', '', $key)] = get_post_meta( $id, '_' . $key, true );
 						$this->unuque[] = $key;
 						if(!empty($address[str_replace($type . '_', '', $key)]) && ( strpos($key, 'new_fild') === false) && (isset($this->unuque) && !in_array($key, $this->unuque) ))
-						echo  '<label><strong>'. $field['label']. ':</strong></label> ' . $address[str_replace($type . '_', '', $key)].'<br />';	
+						echo  '<label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $address[str_replace($type . '_', '', $key)] ).'<br />';	
 						
 					}
 				}
@@ -828,35 +905,35 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 	}
 	public function checkout_create_order( $order, $data ) {
 		$billing_data = $this->woocommerce_get_customer_meta_fields_saphali();
-		
-		if(is_array($billing_data["order"])) {
-			foreach ( $billing_data["order"] as $key => $field ) {
-				if (isset($field['show']) && !$field['show'] || $key == 'order_comments') continue;
-				if(isset($_POST[$key])){
-					$custom_field = sanitize_text_field( $_POST[$key] );
-					$order->update_meta_data( '_' . $key, $custom_field );
-				} elseif ( isset( $data['order'][$key] ) ) {
-					$custom_field = sanitize_text_field( $data['order'][$key] );
-					$order->update_meta_data( '_' . $key, $custom_field );
-				}
-			}
+
+		if ( ! is_array( $billing_data ) || ! is_array( $data ) ) {
+			return;
 		}
-		foreach ( array("billing", "shipping") as $type )
-		{
-			if ( isset($billing_data[$type]) && is_array($billing_data[$type]))
-			{
-				foreach ( $billing_data[$type] as $key => $field ) {
-					
-					if (isset($field['public']) && $field['public']) {
-						if(isset($_POST[$key])){
-							$custom_field = sanitize_text_field( $_POST[$key] );
-							$order->update_meta_data( '_' . $key, $custom_field );
-						} elseif ( isset( $data[$type][$key] ) ) {
-							$custom_field = sanitize_text_field( $data[$type][$key] );
-							$order->update_meta_data( '_' . $key, $custom_field );
-						}
-					}
+
+		foreach ( array( 'billing', 'shipping', 'order' ) as $type ) {
+			if ( empty( $billing_data[ $type ] ) || ! is_array( $billing_data[ $type ] ) ) {
+				continue;
+			}
+
+			foreach ( $billing_data[ $type ] as $key => $field ) {
+				if (
+					( isset( $field['show'] ) && ! $field['show'] )
+					|| 'order_comments' === $key
+					|| ! $this->is_checkout_field_active( $field, $data )
+					|| ( 'order' !== $type && empty( $field['public'] ) )
+				) {
+					continue;
 				}
+
+				if ( array_key_exists( $key, $data ) && is_scalar( $data[ $key ] ) ) {
+					$value = (string) $data[ $key ];
+				} elseif ( isset( $_POST[ $key ] ) && is_scalar( $_POST[ $key ] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Missing
+					$value = (string) wp_unslash( $_POST[ $key ] ); // phpcs:ignore WordPress.Security.NonceVerification.Missing
+				} else {
+					continue;
+				}
+
+				$order->update_meta_data( '_' . $key, sanitize_text_field( $value ) );
 			}
 		}
 	}
@@ -866,8 +943,12 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 			if(is_array($billing_data["order"])) {
 				foreach ( $billing_data["order"] as $key => $field ) {
 					if (isset($field['show']) && !$field['show'] || $key == 'order_comments') continue;
-					if(!empty($_POST[$key]))
-						update_post_meta( $order_id, '_' . $key, $_POST[$key] );
+					if ( isset( $_POST[ $key ] ) && is_scalar( $_POST[ $key ] ) ) {
+						$value = sanitize_text_field( wp_unslash( (string) $_POST[ $key ] ) );
+						if ( '' !== $value ) {
+							update_post_meta( $order_id, '_' . $key, $value );
+						}
+					}
 				}
 			}
 			foreach ( array("billing", "shipping") as $type )
@@ -875,8 +956,11 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 				if ( isset($billing_data[$type]) && is_array($billing_data[$type]))
 				{
 					foreach ( $billing_data[$type] as $key => $field ) {
-						if (isset($field['public']) && $field['public'] && !empty($_POST[$key])) {
-							update_post_meta( $order_id, '_' . $key, $_POST[$key] );
+						if ( isset( $field['public'] ) && $field['public'] && isset( $_POST[ $key ] ) && is_scalar( $_POST[ $key ] ) ) {
+							$value = sanitize_text_field( wp_unslash( (string) $_POST[ $key ] ) );
+							if ( '' !== $value ) {
+								update_post_meta( $order_id, '_' . $key, $value );
+							}
 						}
 					}
 				}
@@ -984,16 +1068,16 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 		if(!$count) echo '<h2>Дополнительные поля</h2>'; 
 		$count++;
 			?>
-			<h3><?php echo $fieldset['title']; ?></h3>
+			<h3><?php echo esc_html( $fieldset['title'] ); ?></h3>
 			<table class="form-table">
 				<?php
 				foreach( $fieldset['fields'] as $key => $field ) :
 					?>
 					<tr>
-						<th><label for="<?php echo $key; ?>"><?php echo $field['label']; ?></label></th>
+						<th><label for="<?php echo esc_attr( $key ); ?>"><?php echo esc_html( $field['label'] ); ?></label></th>
 						<td>
-							<input type="text" name="<?php echo $key; ?>" id="<?php echo $key; ?>" value="<?php echo esc_attr( get_user_meta( $user->ID, $key, true ) ); ?>" class="regular-text" /><br/>
-							<span class="description"><?php echo isset($field['description']) ? $field['description'] : ''; ?></span>
+							<input type="text" name="<?php echo esc_attr( $key ); ?>" id="<?php echo esc_attr( $key ); ?>" value="<?php echo esc_attr( get_user_meta( $user->ID, $key, true ) ); ?>" class="regular-text" /><br/>
+							<span class="description"><?php echo isset( $field['description'] ) ? esc_html( $field['description'] ) : ''; ?></span>
 						</td>
 					</tr>
 					<?php
@@ -1105,10 +1189,20 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 		return $this->keys;
     }
 	function woocommerce_saphali_page_s_l () {
-		if($this->get_checkout_type() === 'block')
+		if ( ! current_user_can( 'manage_woocommerce' ) ) {
+			wp_die( esc_html__( 'Insufficient permissions.', 'saphali-woocommerce-lite' ), '', array( 'response' => 403 ) );
+		}
+
+		if ( $this->get_checkout_type() === 'block' ) {
+			// Block settings have a separate nonce checked when saving/resetting.
 			require_once (SAPHALI_PLUGIN_DIR_PATH . 'admin/admin-page-block.php');
-		else
+		} else {
+			// Check intent before any classic settings file can process a POST.
+			if ( 'POST' === ( $_SERVER['REQUEST_METHOD'] ?? '' ) ) {
+				check_admin_referer( 'fields-nonce', '_wpnonce' );
+			}
 			require_once (SAPHALI_PLUGIN_DIR_PATH . 'admin/admin-page.php');
+		}
 	}
 	public function get_checkout_type() {
 		// CartCheckoutUtils::is_checkout_block_default()
@@ -1269,81 +1363,44 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 		return $show_fields;
 	}
 	function woocommerce_get_customer_meta_fields_saphali() {
-		if(! isset($this->fieldss) )
-			$this->fieldss = get_option('woocommerce_saphali_filds_filters');
-		$fieldss = $this->fieldss;
-		$show_fields = $this->woocommerce_get_customer_meta_fields_saph_ed();
+		if ( ! isset( $this->fieldss ) ) {
+			$this->fieldss = get_option( 'woocommerce_saphali_filds_filters' );
+		}
 
-		
+		if ( ! is_array( $this->fieldss ) ) {
+			return array();
+		}
 
-		if(is_array($fieldss)) {
-			if(is_array($fieldss["billing"])) {
-				$billing = array();
-				foreach($fieldss["billing"] as $key => $value) {
-					if(isset($show_fields["billing"]['fields'][$key])) continue;
-					
-					foreach($value as $k_post=> $v_post){
-									if( 'on' == $v_post  ) {
-										$value[$k_post] = true;
-									} elseif(in_array($k_post, array('public','clear','required'))) {  $value[$k_post] = false; }
-					}
-					$billing = array_merge( $billing , array ($key => $value));
-				}
+		$core_fields = $this->woocommerce_get_customer_meta_fields_saph_ed();
+		$result      = array();
+
+		foreach ( array( 'billing', 'shipping', 'order' ) as $type ) {
+			if ( empty( $this->fieldss[ $type ] ) || ! is_array( $this->fieldss[ $type ] ) ) {
+				continue;
 			}
-			if(is_array($fieldss["shipping"])) {
-				$shipping = array();
-				foreach($fieldss["shipping"] as $key => $value) {
-					if(isset($show_fields["shipping"]['fields'][$key])) continue;
-					foreach($value as $k_post=> $v_post){
-						if( 'on' == $v_post  ) {
-							$value[$k_post] = true;
-						} elseif(in_array($k_post, array('public','clear','required'))) {  $value[$k_post] = false; }
-					}
-					$shipping = array_merge( $shipping , array ($key => $value));
+
+			foreach ( $this->fieldss[ $type ] as $key => $field ) {
+				if ( isset( $core_fields[ $type ]['fields'][ $key ] ) || ! is_array( $field ) ) {
+					continue;
 				}
-			}
-			if(is_array($fieldss["order"])) {
-				$orders = array();
-				foreach($fieldss["order"] as $key => $value) {
-					if(isset($show_fields["order"]['fields'][$key])) continue;
-					foreach($value as $k_post=> $v_post){
-						if( 'on' == $v_post  ) {
-							$value[$k_post] = true;
-						} elseif(in_array($k_post, array('public','clear','required'))) {  $value[$k_post] = false; }
+
+				foreach ( $field as $property => $value ) {
+					if ( 'on' === $value ) {
+						$field[ $property ] = true;
+					} elseif ( in_array( $property, array( 'public', 'clear', 'required' ), true ) ) {
+						$field[ $property ] = true === $value || 1 === $value || '1' === $value;
 					}
-					$orders = array_merge( $orders , array ($key => $value));
 				}
+
+				$result[ $type ][ $key ] = $field;
 			}
 		}
 
-		if(!isset($show_fields['billing']['title'])) {
-			$_show_fields['billing']['title'] = $show_fields['billing']['title'];
-		}
-			
-		  if(isset($billing))
-		  $_show_fields['billing'] =   $billing;
-		  
-		if(!isset($show_fields['shipping']['title'])) {
-			$_show_fields['shipping']['title'] = $show_fields['shipping']['title'];
-		}
-			
-		  if(isset($shipping))
-		  $_show_fields['shipping'] =   $shipping;
-		
-
-		if(isset($show_fields['order']) && !(@is_array($show_fields['order']['fields']))) {
-			$_show_fields['order']['title'] = 'Дополнительные поля'; 
-		}
-		if(isset($orders))
-		 $_show_fields['order'] =   $orders;
-		if (isset($_show_fields)) {
-		return $_show_fields;
-	}
-		
+		return $result;
 	}
 	function woocommerce_save_customer_meta_fields_saphali( $user_id ) {
-		if ( ! current_user_can( 'manage_woocommerce' ) )
-			return $columns;
+		if ( ! current_user_can( 'manage_woocommerce' ) || ! current_user_can( 'edit_user', $user_id ) )
+			return;
 
 		$show_fields = $this->woocommerce_get_customer_meta_fields_saphali();
 		if(!empty($show_fields["billing"])) {
@@ -1361,8 +1418,8 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 		if(isset($save_fields) && is_array($save_fields))
 		foreach( $save_fields as $fieldset )
 			foreach( $fieldset['fields'] as $key => $field )
-				if ( isset( $_POST[ $key ] ) )
-					update_user_meta( $user_id, $key, trim( esc_attr( $_POST[ $key ] ) ) );
+				if ( isset( $_POST[ $key ] ) && is_scalar( $_POST[ $key ] ) )
+					update_user_meta( $user_id, $key, sanitize_text_field( wp_unslash( (string) $_POST[ $key ] ) ) );
 	}
 	function woocommerce_admin_order_data_after_billing_address_s($order) {
 		$billing_data = $this->woocommerce_get_customer_meta_fields_saphali();
@@ -1380,7 +1437,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 			if( $value_fild && isset($field["type"]) && in_array($field["type"] , array('select', 'radio')) && isset($field["options"][$value_fild]) ) {
 				$value_fild = $field["options"][$value_fild];
 			}
-			if ( $value_fild && !empty($field['label']) ) echo '<p><strong>'.$field['label'].':</strong> '.$value_fild.'</p>';
+			if ( $value_fild && !empty($field['label']) ) echo '<p><strong>'.esc_html( $field['label'] ).':</strong> '.esc_html( $value_fild ).'</p>';
 			
 			endforeach;
 		}
@@ -1399,7 +1456,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 			elseif ( version_compare( WOOCOMMERCE_VERSION, '3.0', '<' ) ) 
 			$value_fild = $order->__get( $key );
 			else $value_fild = $order->get_meta( '_' . $key );
-			if ( $value_fild && !empty($field['label']) ) echo '<p><strong>'.$field['label'].':</strong> '.$value_fild.'</p>';
+			if ( $value_fild && !empty($field['label']) ) echo '<p><strong>'.esc_html( $field['label'] ).':</strong> '.esc_html( $value_fild ).'</p>';
 			
 			endforeach;
 		}
@@ -1419,7 +1476,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 			else $value_fild = $order->get_meta( '_' . $key );
 			if ( $value_fild && !empty($field['label']) ) 
 
-			echo '<div class="form-field form-field-wide"><label>'. $field['label']. ':</label> ' . $value_fild.'</div>';
+			echo '<div class="form-field form-field-wide"><label>'. esc_html( $field['label'] ). ':</label> ' . esc_html( $value_fild ).'</div>';
 			
 			endforeach;
 		}
@@ -1562,9 +1619,12 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 			$order = new WC_Order( $this->email_order_id );
 
 			$billing_data = $this->woocommerce_get_customer_meta_fields_saphali();
+			if ( ! is_array( $billing_data ) ) {
+				return;
+			}
 			echo '<div class="address">';
 
-			if(is_array($billing_data["billing"]) && !$_billing_data) {
+			if ( ! empty( $billing_data['billing'] ) && is_array( $billing_data['billing'] ) && empty( $_billing_data ) ) {
 				foreach ( $billing_data["billing"] as $key => $field ) : if (isset($field['show']) && !$field['show']) continue;
 					$field_name = '_'.$key;
 					if ( version_compare( WOOCOMMERCE_VERSION, '2.1.0', '<' ) ) 
@@ -1576,10 +1636,10 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 						$value_fild = $field["options"][$value_fild];
 					}
 					if ( $value_fild && !empty($field['label']) ) 
-					echo '<div class="form-field form-field-wide"><label><strong>'. $field['label']. ':</strong></label> ' . $value_fild.'</div>';
+					echo '<div class="form-field form-field-wide"><label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $value_fild ).'</div>';
 				endforeach;
 			}
-			if(is_array($billing_data["shipping"]) && !$_shipping_data) {
+			if ( ! empty( $billing_data['shipping'] ) && is_array( $billing_data['shipping'] ) && empty( $_shipping_data ) ) {
 				foreach ( $billing_data["shipping"] as $key => $field ) : if (isset($field['show']) && !$field['show']) continue;
 					$field_name = '_'.$key;
 					if ( version_compare( WOOCOMMERCE_VERSION, '2.1.0', '<' ) ) 
@@ -1588,10 +1648,10 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 					$value_fild = $order->__get( $key );
 					else $value_fild = $order->get_meta( '_' . $key );
 					if ( $value_fild  && !empty($field['label'])) 
-					echo '<div class="form-field form-field-wide"><label><strong>'. $field['label']. ':</strong></label> ' . $value_fild.'</div>';
+					echo '<div class="form-field form-field-wide"><label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $value_fild ).'</div>';
 				endforeach;
 			}
-			if(is_array($billing_data["order"])) {
+			if ( ! empty( $billing_data['order'] ) && is_array( $billing_data['order'] ) ) {
 			foreach ( $billing_data["order"] as $key => $field ) : if (isset($field['show']) && !$field['show']) continue;
 
 				 $field_name = '_'.$key;
@@ -1603,7 +1663,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 					$value_fild = $order->get_meta( '_' . $key );
 				if ( $value_fild && !empty($field['label']) ) 
 
-				echo '<div class="form-field form-field-wide"><label><strong>'. $field['label']. ':</strong></label> ' . $value_fild.'</div>';
+				echo '<div class="form-field form-field-wide"><label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $value_fild ).'</div>';
 				
 			endforeach;
 			}
@@ -1674,7 +1734,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 						$value_fild = $field["options"][$value_fild];
 					}
 					if ( $value_fild  && !empty($field['label'])) 
-					echo '<div class="form-field form-field-wide"><label><strong>'. $field['label']. ':</strong></label> ' . $value_fild.'</div>';
+					echo '<div class="form-field form-field-wide"><label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $value_fild ).'</div>';
 				endforeach;
 			}
 			if(isset($billing_data["shipping"]) && is_array($billing_data["shipping"]) && !$_shipping_data) {
@@ -1686,7 +1746,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 					$value_fild = $order->__get( $key );
 					else $value_fild = $order->get_meta( '_' . $key );
 					if ( $value_fild  && !empty($field['label']) ) 
-					echo '<div class="form-field form-field-wide"><label><strong>'. $field['label']. ':</strong></label> ' . $value_fild.'</div>';
+					echo '<div class="form-field form-field-wide"><label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $value_fild ).'</div>';
 				endforeach;
 			}
 			if(isset($billing_data["order"]) && is_array($billing_data["order"]) ) {
@@ -1698,7 +1758,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 					$value_fild = $order->__get( $key );
 					else $value_fild = $order->get_meta( '_' . $key );
 					if ( $value_fild && !empty($field['label']) ) 
-					echo '<div class="form-field form-field-wide"><label><strong>'. $field['label']. ':</strong></label> ' . $value_fild.'</div>';
+					echo '<div class="form-field form-field-wide"><label><strong>'. esc_html( $field['label'] ). ':</strong></label> ' . esc_html( $value_fild ).'</div>';
 				endforeach;
 			}
 			echo '</div>';

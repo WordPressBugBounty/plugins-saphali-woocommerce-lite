@@ -4,9 +4,12 @@ use Automattic\WooCommerce\Blocks\Domain\Services\CheckoutFields;
 if (! defined('ABSPATH')) {
     exit;
 }
+if ( ! current_user_can( 'manage_woocommerce' ) ) {
+    wp_die( esc_html__( 'Insufficient permissions.', 'saphali-woocommerce-lite' ), '', array( 'response' => 403 ) );
+}
 if(version_compare(WC_VERSION, '8.5.0', '<')) {
     $warning_massage = sprintf(__('Для работы плагина Saphali WooCommerce Lite в блоковом чекауте требуется WooCommerce 8.5.0 или выше. У Вас установлен WooCommerce %s', 'saphali-woocommerce-lite'), WC_VERSION);
-    echo '<div class="notice notice-error is-dismissible"><p>' . $warning_massage . '</p></div>';
+    echo '<div class="notice notice-error is-dismissible"><p>' . esc_html( $warning_massage ) . '</p></div>';
 }
 $fsss = new Saphali_DateTime_Checkout_Field();
 $render_fields = $fsss->render_fields();
@@ -55,12 +58,26 @@ if ((! empty($_POST['saphali_save_fields']) || ! empty($_POST['saphali_reset_fie
                     }
 
                     if ( is_array( $field_values ) ) {
-                        $curent_default_field = isset($_default_field[ $field_key ]) ? $_default_field[ $field_key ] : array();
+                        $clean_field_key = isset( $_default_field[ $field_key ] )
+                            ? $field_key
+                            : sanitize_key( (string) $field_key );
+                        if ( '' === $clean_field_key ) {
+                            continue;
+                        }
+
+                        $curent_default_field = isset( $_default_field[ $field_key ] ) ? $_default_field[ $field_key ] : array();
                         if(isset($field_values['options']) && is_array($field_values['options'])) {
                             $options = array();
                             // Предполагаем, что $option_values — это массив с ключом и значением
-                            foreach ( (array)$field_values['options'] as $option_label => $option_value ) {
-                                $options[ sanitize_text_field( $option_label ) ] = sanitize_text_field( $option_value );
+                            foreach ( (array) wp_unslash( $field_values['options'] ) as $option_label => $option_value ) {
+                                if ( ! is_scalar( $option_value ) ) {
+                                    continue;
+                                }
+                                $clean_option_label = sanitize_key( (string) $option_label );
+                                if ( '' === $clean_option_label ) {
+                                    continue;
+                                }
+                                $options[ $clean_option_label ] = sanitize_text_field( (string) $option_value );
                             }
                             $curent_default_field['options'] = $options;
                         } elseif(isset($field_values['type']) && in_array($field_values['type'], array('select', 'radio'))) {
@@ -68,18 +85,34 @@ if ((! empty($_POST['saphali_save_fields']) || ! empty($_POST['saphali_reset_fie
                             $curent_default_field['options'] = $options;
                         }
                         
-                        // Санитизация и сохранение стандартных полей
-                        $data[ $group ][ $field_key ] = wp_parse_args( wp_parse_args( array(
-                            'label'           => isset($field_values['label']) ? str_replace(array('&#039;', "'"), '’', sanitize_text_field( wp_unslash ($field_values['label']) )) : '',
-                            // 'placeholder'     => str_replace(array('&#039;', "'"), '’', sanitize_text_field( wp_unslash ($field_values['placeholder']) )),
-                            'order'           => isset($field_values['order']) ? intval( $field_values['order'] ) : '',
-                            'required'        => isset( $field_values['required'] ) && $field_values['required'] === 'on' ? true : false,
-                            'public'          => isset( $field_values['public'] ) && $field_values['public'] === 'on' ? true : false,
-                            'payment_method'  => isset($field_values['payment_method']) ? array_map( 'sanitize_text_field', (array)$field_values['payment_method'] ) : '0',
-                            'shipping_method' => isset($field_values['shipping_method']) ? array_map( 'sanitize_text_field', (array)$field_values['shipping_method'] ) : '0',
-                            'added' => isset( $field_values['added'] ) && $field_values['added'] === 'on' ? true : false
-                            // Добавьте другие атрибуты при необходимости
-                        ), $_POST[ $group ][ $field_key ]),  $curent_default_field);
+                        // Keep only fields used by the plugin. Do not merge arbitrary POST keys
+                        // into the persisted checkout-field configuration.
+                        $sanitized_field = array(
+                            'label'           => isset( $field_values['label'] ) && is_scalar( $field_values['label'] )
+                                ? str_replace( array( '&#039;', "'" ), '’', sanitize_text_field( wp_unslash( (string) $field_values['label'] ) ) )
+                                : '',
+                            'order'           => isset( $field_values['order'] ) && is_scalar( $field_values['order'] )
+                                ? absint( $field_values['order'] )
+                                : '',
+                            'required'        => isset( $field_values['required'] ) && 'on' === $field_values['required'],
+                            'public'          => isset( $field_values['public'] ) && 'on' === $field_values['public'],
+                            'payment_method'  => isset( $field_values['payment_method'] )
+                                ? array_values( array_filter( array_map( 'sanitize_text_field', (array) wp_unslash( $field_values['payment_method'] ) ), 'strlen' ) )
+                                : array( '0' ),
+                            'shipping_method' => isset( $field_values['shipping_method'] )
+                                ? array_values( array_filter( array_map( 'sanitize_text_field', (array) wp_unslash( $field_values['shipping_method'] ) ), 'strlen' ) )
+                                : array( '0' ),
+                            'added'           => isset( $field_values['added'] ) && 'on' === $field_values['added'],
+                        );
+
+                        if ( isset( $field_values['type'] ) && is_scalar( $field_values['type'] ) ) {
+                            $sanitized_field['type'] = sanitize_key( wp_unslash( (string) $field_values['type'] ) );
+                        }
+                        if ( isset( $field_values['placeholder'] ) && is_scalar( $field_values['placeholder'] ) ) {
+                            $sanitized_field['placeholder'] = sanitize_text_field( wp_unslash( (string) $field_values['placeholder'] ) );
+                        }
+
+                        $data[ $group ][ $clean_field_key ] = wp_parse_args( $sanitized_field, $curent_default_field );
                     }
                 }
     
@@ -104,24 +137,49 @@ if ((! empty($_POST['saphali_save_fields']) || ! empty($_POST['saphali_reset_fie
                         $data['extra']['new_fields'] = array();
                         for ( $i = 0; $i < $new_field_count; $i++ ) {
                             // Получаем значения для текущего нового поля
-                            $key = isset( $new_fields['key'][ $i ] ) ? sanitize_text_field( $new_fields['key'][ $i ] ) : '';
-                            $label = isset( $new_fields['label'][ $i ] ) ? sanitize_text_field( wp_unslash($new_fields['label'][ $i ]) ) : '';
-                            $placeholder = isset( $new_fields['placeholder'][ $i ] ) ? sanitize_text_field( wp_unslash ($new_fields['placeholder'][ $i ] ) ) : '';
-                            $type = isset( $new_fields['type'] ) ? sanitize_text_field( $new_fields['type'] ) : 'text';
+                            $key = isset( $new_fields['key'][ $i ] ) && is_scalar( $new_fields['key'][ $i ] )
+                                ? sanitize_key( wp_unslash( (string) $new_fields['key'][ $i ] ) )
+                                : '';
+                            $label = isset( $new_fields['label'][ $i ] ) && is_scalar( $new_fields['label'][ $i ] )
+                                ? sanitize_text_field( wp_unslash( (string) $new_fields['label'][ $i ] ) )
+                                : '';
+                            $placeholder = isset( $new_fields['placeholder'][ $i ] ) && is_scalar( $new_fields['placeholder'][ $i ] )
+                                ? sanitize_text_field( wp_unslash( (string) $new_fields['placeholder'][ $i ] ) )
+                                : '';
+                            $type = isset( $new_fields['type'] ) && is_scalar( $new_fields['type'] )
+                                ? sanitize_key( wp_unslash( (string) $new_fields['type'] ) )
+                                : 'text';
+                            if ( ! in_array( $type, array( 'text', 'select', 'radio', 'checkbox', 'textarea', 'date' ), true ) ) {
+                                $type = 'text';
+                            }
                             $order = isset( $new_fields['order'][ $i ] ) ? intval( $new_fields['order'][ $i ] ) : 0;
                             $public = isset( $new_fields['public'][ $i ] ) && $new_fields['public'][ $i ] === 'on' ? true : false;
                             $required = isset( $new_fields['required'] ) && $new_fields['required'] === 'on' ? true : false;
                             // Обработка payment_method и shipping_method как массивов
-                            $payment_method = isset( $new_fields['payment_method'][ $i ] ) ? sanitize_text_field( $new_fields['payment_method'][ $i ] ) : '0';
-                            $shipping_method = isset( $new_fields['shipping_method'][ $i ] ) ? sanitize_text_field( $new_fields['shipping_method'][ $i ] ) : '0';
+                            $payment_method = isset( $new_fields['payment_method'][ $i ] ) && is_scalar( $new_fields['payment_method'][ $i ] )
+                                ? sanitize_text_field( wp_unslash( (string) $new_fields['payment_method'][ $i ] ) )
+                                : '0';
+                            $shipping_method = isset( $new_fields['shipping_method'][ $i ] ) && is_scalar( $new_fields['shipping_method'][ $i ] )
+                                ? sanitize_text_field( wp_unslash( (string) $new_fields['shipping_method'][ $i ] ) )
+                                : '0';
     
                             // Если есть опции (например, для select), обработаем их
                             $options = array();
                             if ( isset( $_POST[ $group ][$new_fields['key'][ $i ]]['options'] ) && is_array( $_POST[ $group ][$new_fields['key'][ $i ]]['options'] ) ) {
                                 foreach ( $_POST[ $group ][$new_fields['key'][ $i ]]['options'] as $option_key => $option_values ) {
                                     // Предполагаем, что $option_values — это массив с ключом и значением
-                                    foreach ( $option_values as $option_label => $option_value ) {
-                                        $options[ sanitize_text_field( $option_label ) ] = sanitize_text_field( $option_value );
+                                    if ( ! is_array( $option_values ) ) {
+                                        continue;
+                                    }
+                                    foreach ( wp_unslash( $option_values ) as $option_label => $option_value ) {
+                                        if ( ! is_scalar( $option_value ) ) {
+                                            continue;
+                                        }
+                                        $clean_option_label = sanitize_key( (string) $option_label );
+                                        if ( '' === $clean_option_label ) {
+                                            continue;
+                                        }
+                                        $options[ $clean_option_label ] = sanitize_text_field( (string) $option_value );
                                     }
                                 }
                             }
@@ -228,7 +286,7 @@ $position = isset($fieldss['extra']['position-order-fields']) ? $fieldss['extra'
                     // if(empty($fields[$method])) continue;
                 ?><tr class="nodrop nodrag">
                         <td class="title" colspan="12">
-                            <h3><?php echo $title; ?></h3>
+                            <h3><?php echo esc_html( $title ); ?></h3>
                         </td>
                     </tr><?php
                         if (is_array($fields[$method])):
@@ -266,54 +324,54 @@ $position = isset($fieldss['extra']['position-order-fields']) ? $fieldss['extra'
                                 // $key_value = $key;
                             ?>
                             <tr>
-                                <td><input type="text" name="<?php echo $method; ?>[<?php echo esc_attr( $key_value); ?>][key]" disabled value="<?php echo esc_attr( $key_value ); ?>" /></td>
-                                <td><input type="text" name="<?php echo $method; ?>[<?php echo esc_attr( $key_value); ?>][label]" value="<?php echo esc_attr($label); ?>" />
+                                <td><input type="text" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( $key_value); ?>][key]" disabled value="<?php echo esc_attr( $key_value ); ?>" /></td>
+                                <td><input type="text" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( $key_value); ?>][label]" value="<?php echo esc_attr($label); ?>" />
                                 <div <?php if (isset($val['type']) && ($val['type'] == 'select' || $val['type'] == 'radio')) {
                                         echo ' class="option-area"';
-                                    } else echo ' style="display: none;"';  ?> > <?php echo __('Options:', 'saphali-woocommerce-lite');  if (!isset($val['type']) || isset($val['type']) && $val['type'] != 'select' && $val['type'] != 'radio') { ?><input value='<?php echo esc_attr($placeholder); ?>' type="text" name="<?php echo $method; ?>[<?php echo esc_attr( $key_value) ?>][placeholder]" /><?php } else {
+                                    } else echo ' style="display: none;"';  ?> > <?php echo __('Options:', 'saphali-woocommerce-lite');  if (!isset($val['type']) || isset($val['type']) && $val['type'] != 'select' && $val['type'] != 'radio') { ?><input value='<?php echo esc_attr($placeholder); ?>' type="text" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( $key_value) ?>][placeholder]" /><?php } else {
                 if (isset($val['options']) && is_array($val['options'])) {
                     foreach ($val['options'] as $key_option => $val_option) { ?>
-                                <span><br /><input class="options" type="text" name="<?php echo $method; ?>[<?php echo esc_attr( $key_value) ?>][options][<?php echo $key_option; ?>]" value="<?php echo $val_option ?>" /> <span class="delete-option" style="cursor:pointer;border:1px solid">Удалить</span></span>
+                                <span><br /><input class="options" type="text" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( $key_value) ?>][options][<?php echo esc_attr( $key_option ); ?>]" value="<?php echo esc_attr( $val_option ); ?>" /> <span class="delete-option" style="cursor:pointer;border:1px solid">Удалить</span></span>
 
                             <?php } ?>
-                            <div class="button add_option" rel="<?php echo $key; ?>">Добавить еще</div>
+                            <div class="button add_option" rel="<?php echo esc_attr( $key ); ?>">Добавить еще</div>
                     <?php
                     }
                 } ?>
 
                                 </div>
                             </td>
-                                <!-- <td><input type="text" name="<?php echo $method; ?>[<?php echo esc_attr( $key_value); ?>][placeholder]" value="<?php echo esc_attr($placeholder); ?>" /></td> -->
+                                <!-- <td><input type="text" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( $key_value); ?>][placeholder]" value="<?php echo esc_attr($placeholder); ?>" /></td> -->
                                
                 <!-- <td><input <?php //if (isset($val['clear']) && $val['clear']) echo 'checked' ?> class="<?php //echo isset($val['clear']) ? $val['clear'] : ''; ?>" type="checkbox" name="<?php //echo $method; ?>[<?php //echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][clear]" /></td> 
                 <td><?php if (isset($val['class']) && is_array($val['class'])) {
                         foreach ($val['class'] as $v_class) { ?>
-                            <input value='<?php echo $v_class; ?>' type="text" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][class][]" /> <?php }
+                            <input value='<?php echo esc_attr( $v_class ); ?>' type="text" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][class][]" /> <?php }
                                                                                                                                         } else { ?>
-                        <input value='' type="text" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][class][]" /> <?php
+                        <input value='' type="text" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][class][]" /> <?php
                                                                                                                                         } ?>
                 </td>-->
                 <td>
-                    <div class="type-element"><label for="type-element-<?php echo $key; ?>-select">Select</label><input <?php if (isset($val['type']) && $val['type'] == 'select') echo 'checked' ?> type="radio" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="select" id="type-element-<?php echo $key; ?>-select" /></div>
-                    <div class="type-element"><label for="type-element-<?php echo $key; ?>-radio">Radio </label><input <?php if (isset($val['type']) && $val['type'] == 'radio') echo 'checked' ?> type="radio" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="radio" id="type-element-<?php echo $key; ?>-radio" /></div>
-                    <div class="type-element"><label for="type-element-<?php echo $key; ?>-checkbox">Checkbox </label><input <?php if (isset($val['type']) && $val['type'] == 'checkbox') echo 'checked' ?> type="radio" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="checkbox" id="type-element-<?php echo $key; ?>-checkbox" /></div>
-                    <div class="type-element"><label for="type-element-<?php echo $key; ?>-textarea">Textarea </label><input <?php if (isset($val['type']) && $val['type'] == 'textarea') echo 'checked' ?> type="radio" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="textarea" id="type-element-<?php echo $key; ?>-textarea" /></div>
-                    <div class="type-element"><label for="type-element-<?php echo $key; ?>-text"><?php echo (!isset($val['type']) || $val['type'] === 'select' || $val['type'] === 'checkbox' || $val['type'] === ''|| $val['type'] === 'textarea') ? 'Text' : $val['type']; ?> </label><input <?php if (isset($val['type']) && !in_array($val['type'], array('select', 'radio', 'textarea', 'checkbox'))) echo 'checked' ?> type="radio" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="<?php if (isset($val['type']) && !in_array($val['type'], array('select', 'radio', 'textarea', 'checkbox'))) echo $val['type']; ?>" id="type-element-<?php echo $key; ?>-text" /> </div>
+                    <div class="type-element"><label for="type-element-<?php echo esc_attr( $key ); ?>-select">Select</label><input <?php if (isset($val['type']) && $val['type'] == 'select') echo 'checked' ?> type="radio" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="select" id="type-element-<?php echo esc_attr( $key ); ?>-select" /></div>
+                    <div class="type-element"><label for="type-element-<?php echo esc_attr( $key ); ?>-radio">Radio </label><input <?php if (isset($val['type']) && $val['type'] == 'radio') echo 'checked' ?> type="radio" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="radio" id="type-element-<?php echo esc_attr( $key ); ?>-radio" /></div>
+                    <div class="type-element"><label for="type-element-<?php echo esc_attr( $key ); ?>-checkbox">Checkbox </label><input <?php if (isset($val['type']) && $val['type'] == 'checkbox') echo 'checked' ?> type="radio" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="checkbox" id="type-element-<?php echo esc_attr( $key ); ?>-checkbox" /></div>
+                    <div class="type-element"><label for="type-element-<?php echo esc_attr( $key ); ?>-textarea">Textarea </label><input <?php if (isset($val['type']) && $val['type'] == 'textarea') echo 'checked' ?> type="radio" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="textarea" id="type-element-<?php echo esc_attr( $key ); ?>-textarea" /></div>
+                    <div class="type-element"><label for="type-element-<?php echo esc_attr( $key ); ?>-text"><?php echo esc_html( (!isset($val['type']) || $val['type'] === 'select' || $val['type'] === 'checkbox' || $val['type'] === ''|| $val['type'] === 'textarea') ? 'Text' : $val['type'] ); ?> </label><input <?php if (isset($val['type']) && !in_array($val['type'], array('select', 'radio', 'textarea', 'checkbox'))) echo 'checked' ?> type="radio" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="<?php if (isset($val['type']) && !in_array($val['type'], array('select', 'radio', 'textarea', 'checkbox'))) echo esc_attr( $val['type'] ); ?>" id="type-element-<?php echo esc_attr( $key ); ?>-text" /> </div>
                     <?php if ($method !== 'account') { ?>
-                    <div class="type-element"><label for="type-element-<?php echo $key; ?>-date">Date&time </label><input <?php if (isset($val['type']) && $val['type'] == 'date') echo 'checked' ?> type="radio" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="date" id="type-element-<?php echo $key; ?>-date" /></div>
+                    <div class="type-element"><label for="type-element-<?php echo esc_attr( $key ); ?>-date">Date&time </label><input <?php if (isset($val['type']) && $val['type'] == 'date') echo 'checked' ?> type="radio" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][type]" value="date" id="type-element-<?php echo esc_attr( $key ); ?>-date" /></div>
                     <?php } ?>
                                                                                                                             
-                    <input type="hidden" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][order]" value="<?php echo intval($order); ?>" class="order_count" />
+                    <input type="hidden" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][order]" value="<?php echo intval($order); ?>" class="order_count" />
                 </td>
                 <!-- <td></td> -->
                 <td>
-                    <input type="checkbox" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][required]" <?php checked($required); ?> />
-                    <input type="hidden" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][added]"  value="<?php echo $added; ?>" />
+                    <input type="checkbox" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][required]" <?php checked($required); ?> />
+                    <input type="hidden" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][added]"  value="<?php echo esc_attr( $added ); ?>" />
                 </td>
-                <td><input type="checkbox" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][public]" <?php checked($public); ?> /></td>
+                <td><input type="checkbox" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][public]" <?php checked($public); ?> /></td>
                 <td>
                 <?php if ($method !== 'account') { ?>
-                    <select multiple="multiple" width="120px" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][payment_method][]">
+                    <select multiple="multiple" width="120px" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key) ?>][payment_method][]">
                         <option value="0" <?php if (
                                                 isset($val['payment_method']) && (
                                                     is_array($val['payment_method']) && in_array('0', (array)$val['payment_method']) ||
@@ -324,24 +382,24 @@ $position = isset($fieldss['extra']['position-order-fields']) ? $fieldss['extra'
                         <?php
                         foreach (WC()->payment_gateways->payment_gateways() as $gateway) {
                             if ($gateway->enabled != 'yes') continue;
-                        ?><option value="<?php echo $gateway->id; ?>" <?php if (isset($val['payment_method']) && is_array($val['payment_method']) && in_array($gateway->id, (array)$val['payment_method'])) echo 'selected'; ?>><?php echo $gateway->title; ?></option><?php } ?>
+                        ?><option value="<?php echo esc_attr( $gateway->id ); ?>" <?php if (isset($val['payment_method']) && is_array($val['payment_method']) && in_array($gateway->id, (array)$val['payment_method'])) echo 'selected'; ?>><?php echo esc_html( $gateway->title ); ?></option><?php } ?>
                     </select>
                     <?php } ?>
                 </td>
                 <td>
                 <?php if ($method !== 'account') { ?>
-                    <select multiple="multiple" width="120px" name="<?php echo $method; ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][shipping_method][]">
+                    <select multiple="multiple" width="120px" name="<?php echo esc_attr( $method ); ?>[<?php echo esc_attr( ($default_field && strpos($key, "{$method}_") !== 0 ? "{$method}_" : '') . $key); ?>][shipping_method][]">
                         <option value="0" <?php if (isset($val['shipping_method']) && (is_array($val['shipping_method']) && in_array('0', (array)$val['shipping_method']) || empty($val['shipping_method'])) || !isset($val['shipping_method'])) echo 'selected'; ?>><?php _e('Все', 'saphali-woocommerce-lite') ?></option>
                         <?php
                         $no_add_option = true;
                         foreach (WC()->shipping->get_shipping_methods() as $act_id => $shipping) {
                             if ($shipping->enabled == 'no') continue;
                             if (in_array($act_id, (array)$val['shipping_method'])) $no_add_option = false;
-                            ?><option value="<?php echo $act_id; ?>" <?php if (isset($val['shipping_method']) && is_array($val['shipping_method']) && in_array($act_id, (array)$val['shipping_method'])) echo 'selected'; ?>><?php echo $shipping->title ? $shipping->title : $shipping->method_title; ?></option><?php
+                            ?><option value="<?php echo esc_attr( $act_id ); ?>" <?php if (isset($val['shipping_method']) && is_array($val['shipping_method']) && in_array($act_id, (array)$val['shipping_method'])) echo 'selected'; ?>><?php echo esc_html( $shipping->title ? $shipping->title : $shipping->method_title ); ?></option><?php
                         }
     if ($no_add_option && !empty($val['shipping_method'])) {
         $value_shipping_method = is_array($val['shipping_method']) ? $val['shipping_method'][0]: $val['shipping_method'];
-        ?><option value="<?php echo $value_shipping_method; ?>" <?php echo 'selected'; ?>><?php echo $value_shipping_method; ?></option> <?php } ?>
+        ?><option value="<?php echo esc_attr( $value_shipping_method ); ?>" <?php echo 'selected'; ?>><?php echo esc_attr( $value_shipping_method ); ?></option> <?php } ?>
                     </select>
                     <?php } ?>
                             </td>
@@ -353,7 +411,7 @@ $position = isset($fieldss['extra']['position-order-fields']) ? $fieldss['extra'
                         ?>
                         <tr class="nodrop nodrag">
                             <td colspan="12">
-                                <p><button type="button" class="button" id="add_<?php echo $method; ?>_field"><?php _e('+ Добавить поле', 'saphali-woocommerce-lite'); ?></button></p>
+                                <p><button type="button" class="button" id="add_<?php echo esc_attr( $method ); ?>_field"><?php _e('+ Добавить поле', 'saphali-woocommerce-lite'); ?></button></p>
                             </td>
                         </tr>
                 <?php

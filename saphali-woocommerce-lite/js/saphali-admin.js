@@ -1,6 +1,18 @@
 (function ($) {
   "use strict";
 
+  function escapeHtml(value) {
+    return String(value).replace(/[&<>"']/g, function (character) {
+      return {
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#039;",
+      }[character];
+    });
+  }
+
   // ======== Логика скрытия/отображения полей в классическом Checkout ========
 
   if (typeof saphaliSettings.saphaliKeys !== "undefined") {
@@ -239,11 +251,11 @@
 
   var options_payment_method = "",  options_shipping_method = "";
   $.each($keys, function (i, e) {
-    options_payment_method += '<option value="' + i + '">' + e + "</option>";
+    options_payment_method += '<option value="' + escapeHtml(i) + '">' + escapeHtml(e) + "</option>";
   });
 
   $.each($skeys, function (i, e) {
-    options_shipping_method += '<option value="' + i + '">' + e + "</option>";
+    options_shipping_method += '<option value="' + escapeHtml(i) + '">' + escapeHtml(e) + "</option>";
   });
   var fild_pm;
   $("body").on("click", ".button#billing", function () {

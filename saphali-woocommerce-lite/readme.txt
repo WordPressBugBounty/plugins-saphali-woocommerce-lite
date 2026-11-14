@@ -6,7 +6,7 @@ Donate link: https://saphali.com/donations
 Tags: woocommerce, woo commerce Lite, russian ruble, ukrainian hryvnia, manager fields checkout
 Requires at least: 4.5
 Tested up to: 7.1
-Stable tag: 2.0.2
+Stable tag: 2.0.3
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -48,6 +48,10 @@ See other plugins for WooCommerce online stores in our catalog https://saphali.c
 = Error "Please enter an address to continue" =
 In case of an error (in WC > 3.4) "<em>Please enter an address to continue</em>", check if the <strong>billing_country</strong> field is deleted or disabled. If there is shipping, without a location, WC does not allow placing an order. Shipping zones work by determining the country first (depending on the settings, geolocation, or store address), if this is not possible because there is no corresponding field, this notification is displayed.
 
+= Where do I report security bugs found in this plugin? =
+
+Please report security bugs found in the source code of the plugin through the [Patchstack Vulnerability Disclosure  Program](https://patchstack.com/database/vdp/9e5fbabc-8cc2-4d27-b24e-e9e4e47f889e). The Patchstack team will assist you with verification, CVE assignment, and notify the developers of this plugin.
+
 == Screenshots ==
 
 1. Ability to display a field depending on the shipping or payment method.
@@ -57,7 +61,14 @@ In case of an error (in WC > 3.4) "<em>Please enter an address to continue</em>"
 5. Manage the number of columns in the product catalog and categories.
 6. Switch to Classic Shortcode when editing the Checkout page.
 
+
 == Changelog ==
+
+= 2.0.3 =
+* Security hardening of settings forms and output escaping for custom fields.
+* Fixed malformed classic checkout responses when required conditional address fields are hidden.
+* Hidden fields now remain available to WooCommerce and shipping extensions as empty, non-required values during checkout processing.
+* Hardened custom checkout field handling for PHP 8.x.
 
 = 2.0.2 =
 * Fixed checkout processing when required fields are hidden by the selected shipping or payment method.
