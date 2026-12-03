@@ -3,7 +3,7 @@
 Plugin Name: Saphali Woocommerce Lite
 Plugin URI: http://saphali.com/saphali-woocommerce-plugin-wordpress
 Description: Saphali Woocommerce Lite - это бесплатный вордпресс плагин, который добавляет набор дополнений к интернет-магазину на Woocommerce.
-Version: 2.0.3
+Version: 2.0.4
 Author: Saphali
 Author URI: http://saphali.com/
 Text Domain: saphali-woocommerce-lite
@@ -41,7 +41,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
   
   // Подключение валюты и локализации
  define('SAPHALI_PLUGIN_DIR_URL',plugin_dir_url(__FILE__));
- define('SAPHALI_LITE_VERSION', '2.0.3' );
+ define('SAPHALI_LITE_VERSION', '2.0.4' );
  define('SAPHALI_PLUGIN_DIR_PATH',plugin_dir_path(__FILE__));
  class saphali_lite {
  var $email_order_id;
@@ -53,6 +53,7 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
  protected $keys;
  protected $checkout_type;
  protected $handling_wp_error = false;
+ protected $conditional_shipping_methods = array();
 
  protected static $_instance = null;
     /**
@@ -656,6 +657,8 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 	}
 
 	public function woocommerce_checkout_posted_data( $data ) {
+		$this->conditional_shipping_methods = array();
+
 		if ( ! isset( $this->fieldss ) ) {
 			$this->fieldss = get_option( 'woocommerce_saphali_filds_filters' );
 		}
@@ -663,6 +666,9 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 		if ( ! is_array( $this->fieldss ) ) {
 			return $data;
 		}
+
+		$billing_country_was_inactive = false;
+		$inactive_shipping_condition = false;
 
 		foreach ( array( 'billing', 'shipping', 'order' ) as $type ) {
 			if ( empty( $this->fieldss[ $type ] ) || ! is_array( $this->fieldss[ $type ] ) ) {
@@ -674,13 +680,100 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 					array_key_exists( $key, $data )
 					&& ! $this->is_checkout_field_active( $field, $data )
 				) {
-					// Keep the key for WooCommerce and shipping extensions, but do not
-					// carry a stale value from a method for which the field was visible.
-					$data[ $key ] = '';
+					if ( ! empty( $this->normalize_checkout_methods( $field['shipping_method'] ?? array() ) ) ) {
+						$inactive_shipping_condition = true;
+					}
+
+					// A country is also part of WooCommerce's shipping destination.
+					// An empty country overwrites the customer's existing country before
+					// rates are recalculated. Preserve the pre-2.0.3 omission semantics
+					// for inactive country fields only.
+					if ( in_array( $key, array( 'billing_country', 'shipping_country' ), true ) ) {
+						unset( $data[ $key ] );
+						if ( 'billing_country' === $key ) {
+							$billing_country_was_inactive = true;
+						}
+					} else {
+						$data[ $key ] = '';
+					}
 				}
 			}
 		}
 
+		// Classic checkout copies billing fields into shipping when there is no
+		// separate address. Neither an empty country nor a stale hidden billing
+		// country mirrored into shipping should overwrite the session country.
+		if ( empty( $data['ship_to_different_address'] ) && ! array_key_exists( 'billing_country', $data )
+			&& isset( $data['shipping_country'] ) && ( $billing_country_was_inactive || '' === $data['shipping_country'] ) ) {
+			unset( $data['shipping_country'] );
+		}
+
+		// If we relaxed fields based on submitted shipping methods, verify the
+		// same rates are actually chosen after WooCommerce recalculates them.
+		// Otherwise a stale or forged rate could suppress delivery validation.
+		if ( $inactive_shipping_condition && $this->is_classic_checkout_submission()
+			&& function_exists( 'WC' ) && WC() && isset( WC()->cart, WC()->session )
+			&& is_callable( array( WC(), 'shipping' ) ) && WC()->cart->needs_shipping() ) {
+			$selected = ! empty( $data['shipping_method'] ) && is_array( $data['shipping_method'] )
+				? $data['shipping_method']
+				: WC()->session->get( 'chosen_shipping_methods', array() );
+			if ( is_array( $selected ) ) {
+				$this->conditional_shipping_methods = $selected;
+			}
+		}
+
+		// Do not invent a billing or delivery address. If both countries were
+		// intentionally omitted, a new guest may need the store's country for
+		// WooCommerce's pickup-only shipping validation.
+		if ( ! array_key_exists( 'billing_country', $data ) && ! array_key_exists( 'shipping_country', $data ) ) {
+			$data = $this->maybe_set_pickup_shipping_country( $data );
+		}
+
+		return $data;
+	}
+
+	/**
+	 * Supply a shipping country for a guest with omitted country fields only
+	 * when every current package has a previously listed local pickup rate.
+	 * WooCommerce still recalculates rates and validates the resulting choice.
+	 */
+	protected function maybe_set_pickup_shipping_country( $data ) {
+		if ( ! $this->is_classic_checkout_submission() || ! function_exists( 'WC' ) || ! WC()
+			|| ! isset( WC()->customer, WC()->countries, WC()->cart, WC()->session )
+			|| ! is_callable( array( WC()->cart, 'get_shipping_packages' ) )
+			|| ! WC()->cart->needs_shipping()
+			|| '' !== (string) WC()->customer->get_shipping_country()
+			|| empty( $data['shipping_method'] ) || ! is_array( $data['shipping_method'] ) ) {
+			return $data;
+		}
+
+		$packages = WC()->cart->get_shipping_packages();
+		$selected = $data['shipping_method'];
+		$listed = WC()->session->get( 'previous_shipping_methods', array() );
+		$pickup_ids = (array) apply_filters( 'woocommerce_local_pickup_methods', array( 'local_pickup', 'legacy_local_pickup' ) );
+
+		if ( ! is_array( $packages ) || empty( $packages ) || ! is_array( $listed )
+			|| count( $packages ) !== count( $selected ) ) {
+			return $data;
+		}
+
+		foreach ( $packages as $package_key => $package ) {
+			if ( ! isset( $selected[ $package_key ], $listed[ $package_key ] )
+				|| ! is_string( $selected[ $package_key ] ) || ! is_array( $listed[ $package_key ] )
+				|| ! in_array( $selected[ $package_key ], $listed[ $package_key ], true )
+				|| ! in_array( explode( ':', $selected[ $package_key ], 2 )[0], $pickup_ids, true ) ) {
+				return $data;
+			}
+		}
+
+		$country = WC()->countries->get_base_country();
+		$allowed = WC()->countries->get_shipping_countries();
+		if ( ! is_string( $country ) || '' === $country || ! is_array( $allowed ) || ! isset( $allowed[ $country ] ) ) {
+			return $data;
+		}
+
+		$data['shipping_country'] = $country;
+		$this->conditional_shipping_methods = $selected;
 		return $data;
 	}
 
@@ -697,6 +790,25 @@ use Automattic\WooCommerce\Blocks\Utils\CartCheckoutUtils;
 	public function after_checkout_validation( $data, $errors = array() ) {
 		if ( ! is_wp_error( $errors ) ) {
 			return;
+		}
+
+		// A rate can disappear when WooCommerce recalculates the destination.
+		// Never silently switch to a method for which fields were not validated.
+		if ( ! empty( $this->conditional_shipping_methods ) ) {
+			$chosen = WC()->session->get( 'chosen_shipping_methods', array() );
+			$packages = WC()->shipping()->get_packages();
+			$valid = is_array( $chosen ) && is_array( $packages )
+				&& count( $packages ) === count( $this->conditional_shipping_methods );
+			foreach ( $this->conditional_shipping_methods as $package_key => $rate_id ) {
+				if ( ! $valid || ! is_string( $rate_id ) || ! isset( $chosen[ $package_key ], $packages[ $package_key ]['rates'][ $rate_id ] )
+					|| $chosen[ $package_key ] !== $rate_id ) {
+					$valid = false;
+					break;
+				}
+			}
+			if ( ! $valid ) {
+				$errors->add( 'saphali_conditional_shipping_method', __( 'No shipping method has been selected. Please double check your address, or contact us if you need any help.', 'woocommerce' ) );
+			}
 		}
 
 		if ( ! isset( $this->fieldss ) ) {

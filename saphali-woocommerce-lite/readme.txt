@@ -6,7 +6,7 @@ Donate link: https://saphali.com/donations
 Tags: woocommerce, woo commerce Lite, russian ruble, ukrainian hryvnia, manager fields checkout
 Requires at least: 4.5
 Tested up to: 7.1
-Stable tag: 2.0.3
+Stable tag: 2.0.4
 License: GPLv2 or later
 License URI: http://www.gnu.org/licenses/gpl-2.0.html
 
@@ -63,6 +63,10 @@ Please report security bugs found in the source code of the plugin through the [
 
 
 == Changelog ==
+
+= 2.0.4 =
+* Fixed classic checkout with local pickup when country and address fields are hidden.
+* Verify selected shipping rates after recalculation so conditional checkout fields remain consistent with the actual shipping method.
 
 = 2.0.3 =
 * Security hardening of settings forms and output escaping for custom fields.
